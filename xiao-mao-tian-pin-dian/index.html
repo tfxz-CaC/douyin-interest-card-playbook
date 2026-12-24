@@ -394,7 +394,7 @@ function startGame(){
 /* init */
 $("coverCat").innerHTML=coverCatSVG();
 var iconNodes=document.querySelectorAll("[data-icon]");
-for(var i=0;i<iconNodes.length;i++)var k=iconNodes[i].getAttribute("data-icon");iconNodes[i].innerHTML=(k==="bubbleDish"?dishIcon("strawberryCake"):ICONS[k])||"";
+for(var i=0;i<iconNodes.length;i++){var k=iconNodes[i].getAttribute("data-icon");iconNodes[i].innerHTML=(k==="bubbleDish"?dishIcon("strawberryCake"):ICONS[k])||"";}
 for(var j=0;j<22;j++){
  var sp=document.createElement("div");sp.className="sparkle";
  var sz=3+Math.random()*6;sp.style.width=sz+"px";sp.style.height=sz+"px";
