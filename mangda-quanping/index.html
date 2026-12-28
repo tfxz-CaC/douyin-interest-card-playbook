@@ -128,7 +128,7 @@ function playSound(g, key) {
 // ---------- 布局（设计坐标 720x1560，stage 为可用矩形） ----------
 function layout(stage) {
   const { x, y, w, h } = stage;
-  // 面板宽/左位置由场景决定：详情 94% 居中；Feed 左贴边加宽到约 88.4%，右边缘避开互动列
+  // 面板宽/左位置由场景决定：Feed 与详情统一 94% 屏宽居中正常铺开（不避右侧互动区）
   const panelW = stage.panelW ?? w * 0.94;
   const panelX = stage.panelX ?? x + (w - panelW) / 2;
   const cx = panelX + panelW / 2;
