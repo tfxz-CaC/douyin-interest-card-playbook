@@ -9,8 +9,9 @@
 <style>html,body{margin:0;padding:0;height:100vh;height:100dvh;background:#0b1e3a;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}canvas{display:block;width:100%;height:100vh}</style>
 </head><body><script>
 // 无字母盲打键盘 · 小站全屏版共享核心（Feed 与详情页共用同一局）
-// 玩法：一轮5词，中文词大字 + 全拼提示，字母格开局空白，凭键位记忆点无字母键帽，
-// 敲的字母落进当前格：正中命中绿 / 差1键位偏1键黄 / 更远偏远红。删除退格、跳过词、结算评级。
+// 玩法：一轮5词，中文词大字 + 全拼提示，字母格开局空白，凭键位记忆点无字母键帽。
+// 打对才填绿字前进（键帽亮起+脆响+轻震）；打错不填格、不变红、不前进（键帽变暗抖动+闷声）。
+// 整个词拼完激励成功音效+整排绿闪，再自动下一词。跳过词、结算准确率评级。
 // 目标一律中文词全拼（无空格无声调），词随机轮换不固定。
 
 const ROWS = ['QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
@@ -59,11 +60,12 @@ const POOL_N = { hit: 4, hit2: 4, near: 3, far: 3, tap: 3, del: 2, win: 1 };
 function createGame() {
   return {
     screen: 'play', // play | result
-    round: [], wordIdx: 0, pos: 0, cells: [], // cells: [{ch, state}] 已敲
-    history: [], // 每词 {cn, py, cells, skipped}
+    round: [], wordIdx: 0, pos: 0, cells: [], // cells: [{ch, at}] 只存打对的字母
+    wrong: 0, combo: 0, wordDoneAt: 0,
+    history: [], // 每词 {cn, py, cells, wrong, skipped}
     pool: [], used: new Set(), startedAt: 0, elapsed: 0, locked: false, advanceAt: 0,
     flash: {}, fingers: new Map(), audioReady: false, audioPool: {}, poolIdx: {},
-    totalTyped: 0, totalHit: 0, roundNo: 0,
+    totalCorrect: 0, totalWrong: 0, bestCombo: 0, roundNo: 0,
   };
 }
 
@@ -83,11 +85,11 @@ function pickRound(g) {
 function startRound(g) {
   g.round = pickRound(g);
   g.wordIdx = 0; g.history = []; g.screen = 'play'; g.locked = false;
-  g.totalTyped = 0; g.totalHit = 0; g.startedAt = 0; g.elapsed = 0; g.roundNo++;
+  g.totalCorrect = 0; g.totalWrong = 0; g.combo = 0; g.bestCombo = 0; g.startedAt = 0; g.elapsed = 0; g.roundNo++;
   setupWord(g);
 }
 function setupWord(g) {
-  g.pos = 0; g.cells = []; g.locked = false;
+  g.pos = 0; g.cells = []; g.wrong = 0; g.wordDoneAt = 0; g.locked = false;
 }
 function curWord(g) { return g.round[g.wordIdx]; }
 
@@ -233,15 +235,27 @@ function drawBanner(ctx, L, font) {
   ctx.fillText('无字母盲打键盘', L.panelX + L.w * 0.008, L.panelY - L.h * 0.008);
 }
 
-function drawKeycap(ctx, k, L, pressed, isDel) {
+function drawKeycap(ctx, k, L, flash, isDel, now) {
+  const pressed = !!flash;
+  const kind = flash && flash.kind;
+  const age = flash ? now - flash.at : 9999;
   const depth = Math.max(4, k.h * 0.09);
   const dy = pressed ? depth * 0.75 : 0;
+  // 打错键帽短促横抖（不填格不变红，反馈只在键帽本身）
+  const shakeX = kind === 'wrong' && age < 180 ? Math.sin(age / 22) * k.w * 0.045 * (1 - age / 180) : 0;
+  k = { ...k, x: k.x + shakeX };
   // 底边厚度
   ctx.fillStyle = isDel ? '#16233f' : '#b9b2a0';
   rr(ctx, k.x, k.y + depth, k.w, k.h - depth * 0.4, k.w * 0.16); ctx.fill();
   // 键面
-  ctx.fillStyle = isDel ? '#27395e' : pressed ? '#e3dcc8' : '#f5f0e2';
+  ctx.fillStyle = isDel ? (pressed ? '#33497a' : '#27395e')
+    : kind === 'hit' ? '#c9f2dc' : kind === 'wrong' ? '#cfc9b8' : pressed ? '#e3dcc8' : '#f5f0e2';
   rr(ctx, k.x, k.y + dy, k.w, k.h - depth * 0.4, k.w * 0.16); ctx.fill();
+  if (kind === 'hit' && age < 260) {
+    ctx.strokeStyle = 'rgba(61,220,151,' + (0.9 * (1 - age / 260)) + ')';
+    ctx.lineWidth = Math.max(3, k.w * 0.055);
+    rr(ctx, k.x + 2, k.y + dy + 2, k.w - 4, k.h - depth * 0.4 - 4, k.w * 0.15); ctx.stroke();
+  }
   if (isDel) {
     // 退格图标
     const cx = k.x + k.w / 2, cy = k.y + dy + (k.h - depth * 0.4) / 2;
@@ -317,13 +331,21 @@ function drawGame(ctx, app, g, L, now) {
   ctx.font = Math.round(fs * 0.040) + 'px ' + font;
   ctx.fillText('本轮挑战 · 第 ' + (g.wordIdx + 1) + '/5 词', L.cx, L.challengeY);
 
-  // 中文大词
+  // 中文大词（拼完整词轻跳 + ✓ 激励反馈）
+  const doneAge = g.wordDoneAt ? now - g.wordDoneAt : 9999;
+  const jump = doneAge < 500 ? -Math.sin(doneAge / 500 * Math.PI) * fs * 0.022 : 0;
   ctx.fillStyle = '#ffffff';
   const wordFs = cn.length <= 2 ? fs * 0.17 : cn.length <= 3 ? fs * 0.14 : fs * 0.115;
   ctx.font = '700 ' + Math.round(wordFs) + 'px ' + font;
-  ctx.fillText(cn, L.cx, L.wordY);
+  ctx.fillText(cn, L.cx, L.wordY + jump);
+  if (doneAge < 500) {
+    const cnW = ctx.measureText(cn).width;
+    ctx.fillStyle = '#3ddc97';
+    ctx.font = '700 ' + Math.round(fs * 0.075) + 'px ' + font;
+    ctx.fillText('✓', L.cx + cnW / 2 + fs * 0.055, L.wordY + jump);
+  }
 
-  // 字母空格：开局空白，敲的字母落格变色，当前格高亮
+  // 字母空格：开局空白只当前格高亮；打对才填绿字（带弹入），打错不填格不变红
   const n = py.length;
   const cellGap = fs * 0.016;
   const cellW = Math.min(fs * 0.16, (L.innerW - cellGap * (n - 1)) / n);
@@ -331,21 +353,29 @@ function drawGame(ctx, app, g, L, now) {
   const cellsW = cellW * n + cellGap * (n - 1);
   const cellsX = L.cx - cellsW / 2;
   const cellsY = L.cellsY - cellH / 2;
+  const celebrate = doneAge < 500;
   for (let i = 0; i < n; i++) {
-    const cx = cellsX + i * (cellW + cellGap);
     const cell = g.cells[i];
     const isCur = i === g.pos && !g.locked;
     const pulse = isCur ? 0.55 + 0.45 * Math.sin(now / 260) : 0;
-    ctx.fillStyle = cell ? STATE_BG[cell.state] : 'rgba(40,60,105,0.35)';
-    rr(ctx, cx, cellsY, cellW, cellH, cellW * 0.18); ctx.fill();
-    ctx.strokeStyle = cell ? STATE_COLOR[cell.state]
+    // 新打对的格弹入缩放；词完成整排绿闪
+    let scale = 1;
+    if (cell && now - cell.at < 180) scale = 1 + 0.16 * (1 - (now - cell.at) / 180);
+    const w2 = cellW * scale, h2 = cellH * scale;
+    const cx = cellsX + i * (cellW + cellGap) + (cellW - w2) / 2;
+    const cy = cellsY + (cellH - h2) / 2;
+    ctx.fillStyle = cell
+      ? (celebrate ? 'rgba(61,220,151,' + (0.30 + 0.30 * Math.sin(doneAge / 500 * Math.PI)) + ')' : STATE_BG.hit)
+      : 'rgba(40,60,105,0.35)';
+    rr(ctx, cx, cy, w2, h2, w2 * 0.18); ctx.fill();
+    ctx.strokeStyle = cell ? STATE_COLOR.hit
       : isCur ? 'rgba(245,197,66,' + (0.55 + 0.45 * pulse) + ')' : 'rgba(130,155,205,0.45)';
-    ctx.lineWidth = isCur ? 3 : 2.2;
-    rr(ctx, cx, cellsY, cellW, cellH, cellW * 0.18); ctx.stroke();
+    ctx.lineWidth = isCur || cell ? 3 : 2.2;
+    rr(ctx, cx, cy, w2, h2, w2 * 0.18); ctx.stroke();
     if (cell) {
-      ctx.fillStyle = STATE_COLOR[cell.state];
-      ctx.font = '700 ' + Math.round(cellW * 0.52) + 'px ' + font;
-      ctx.fillText(cell.ch, cx + cellW / 2, cellsY + cellH / 2 + 1);
+      ctx.fillStyle = STATE_COLOR.hit;
+      ctx.font = '700 ' + Math.round(w2 * 0.52) + 'px ' + font;
+      ctx.fillText(cell.ch, cx + w2 / 2, cy + h2 / 2 + 1);
     } else if (isCur) {
       ctx.fillStyle = 'rgba(245,197,66,' + (0.35 + 0.4 * pulse) + ')';
       const bw = cellW * 0.42;
@@ -353,11 +383,10 @@ function drawGame(ctx, app, g, L, now) {
     }
   }
 
-  // 命中计数 + 全拼
-  const hits = g.cells.filter(c => c.state === 'hit').length;
+  // 打对计数 + 全拼
   ctx.fillStyle = '#f5c542';
   ctx.font = Math.round(fs * 0.042) + 'px ' + font;
-  ctx.fillText('命中 ' + hits + '/' + n + ' · 全拼 ' + py.toLowerCase(), L.cx, L.hitY);
+  ctx.fillText('打对 ' + g.cells.length + '/' + n + ' · 全拼 ' + py.toLowerCase(), L.cx, L.hitY);
 
   // 进度圆点
   for (let i = 0; i < 5; i++) {
@@ -367,13 +396,13 @@ function drawGame(ctx, app, g, L, now) {
   }
 
   // 键盘
-  for (const k of L.keys) drawKeycap(ctx, k, L, !!g.flash[k.ch], false);
-  drawKeycap(ctx, L.delKey, L, !!g.flash.DEL, true);
+  for (const k of L.keys) drawKeycap(ctx, k, L, g.flash[k.ch], false, now);
+  drawKeycap(ctx, L.delKey, L, g.flash.DEL, true, now);
 
   // 图例行
   ctx.textAlign = 'left';
   ctx.font = Math.round(fs * 0.037) + 'px ' + font;
-  const legend = [['#3ddc97', '命中'], ['#f5c542', '偏1键'], ['#f0564f', '偏远']];
+  const legend = [['#3ddc97', '打对才前进'], ['#8fa3c8', '打错不填格']];
   let lx = L.innerX;
   for (const [col, label] of legend) {
     ctx.fillStyle = col;
@@ -399,7 +428,8 @@ function drawGame(ctx, app, g, L, now) {
 
 function drawResult(ctx, app, g, L, font) {
   const fs = L.w, cx = L.cx;
-  const rate = g.totalTyped ? Math.round(g.totalHit / g.totalTyped * 100) : 0;
+  const attempts = g.totalCorrect + g.totalWrong;
+  const rate = attempts ? Math.round(g.totalCorrect / attempts * 100) : 0;
   const title = rate >= 95 ? '人形打字机' : rate >= 85 ? '键位大师' : rate >= 70 ? '盲打高手'
     : rate >= 50 ? '手感不错' : rate >= 30 ? '继续热身' : '键位萌新';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -414,9 +444,9 @@ function drawResult(ctx, app, g, L, font) {
   ctx.fillText(rate + '%', cx, L.panelY + L.panelH * 0.26);
   ctx.fillStyle = '#c9d6f2';
   ctx.font = Math.round(fs * 0.042) + 'px ' + font;
-  ctx.fillText('命中 ' + g.totalHit + '/' + g.totalTyped + ' · 用时 ' + g.elapsed.toFixed(1) + ' 秒', cx, L.panelY + L.panelH * 0.345);
+  ctx.fillText('准确率 · 打对 ' + g.totalCorrect + ' · 错按 ' + g.totalWrong + ' · 用时 ' + g.elapsed.toFixed(1) + ' 秒', cx, L.panelY + L.panelH * 0.345);
 
-  // 每词三色回顾
+  // 每词回顾：全绿字母 + 错n次/已跳过
   let ry = L.panelY + L.panelH * 0.41;
   for (const h of g.history) {
     ctx.textAlign = 'left';
@@ -426,31 +456,32 @@ function drawResult(ctx, app, g, L, font) {
     const n = h.py.length;
     // 回顾格按行内剩余宽度缩格，给「已跳过」状态字留位，长词不溢出面板
     const startX = L.innerX + fs * 0.30;
-    const statusW = h.skipped ? fs * 0.115 : 0;
+    const status = h.skipped ? '已跳过' : h.wrong ? '错' + h.wrong + '次' : '';
+    const statusW = status ? fs * 0.115 : 0;
     const availW = L.innerX + L.innerW - startX - statusW - fs * 0.01;
     const cellW = Math.max(10, Math.min(fs * 0.052, (availW - 4 * (n - 1)) / n));
     for (let i = 0; i < n; i++) {
       const cell = h.cells[i];
       const x = startX + i * (cellW + 4);
-      ctx.fillStyle = cell ? STATE_BG[cell.state] : 'rgba(40,60,105,0.35)';
+      ctx.fillStyle = cell ? STATE_BG.hit : 'rgba(40,60,105,0.35)';
       rr(ctx, x, ry - cellW * 0.56, cellW, cellW * 1.12, cellW * 0.2); ctx.fill();
-      ctx.strokeStyle = cell ? STATE_COLOR[cell.state] : 'rgba(130,155,205,0.4)';
+      ctx.strokeStyle = cell ? STATE_COLOR.hit : 'rgba(130,155,205,0.4)';
       ctx.lineWidth = 1.6;
       rr(ctx, x, ry - cellW * 0.56, cellW, cellW * 1.12, cellW * 0.2); ctx.stroke();
       if (cell) {
         ctx.textAlign = 'center';
-        ctx.fillStyle = STATE_COLOR[cell.state];
+        ctx.fillStyle = STATE_COLOR.hit;
         ctx.font = '700 ' + Math.round(cellW * 0.52) + 'px ' + font;
         ctx.fillText(cell.ch, x + cellW / 2, ry + 1);
         ctx.textAlign = 'left';
       }
     }
-    if (h.skipped) {
+    if (status) {
       // 状态字右对齐贴内边距，绝不溢出面板右边缘
       ctx.textAlign = 'right';
-      ctx.fillStyle = '#7e92ba';
+      ctx.fillStyle = h.skipped ? '#7e92ba' : '#f5c542';
       ctx.font = Math.round(fs * 0.032) + 'px ' + font;
-      ctx.fillText('已跳过', L.innerX + L.innerW, ry);
+      ctx.fillText(status, L.innerX + L.innerW, ry);
       ctx.textAlign = 'left';
     }
     ry += L.panelH * 0.082;
@@ -475,21 +506,33 @@ function pressKey(app, g, ch) {
   const word = curWord(g);
   if (!word) return;
   if (!g.startedAt) g.startedAt = performance.now();
-  g.flash[ch] = performance.now();
+  const now = performance.now();
   app.vibrate();
   if (ch === 'DEL') {
+    // 打对才前进规则下无格可删：只给键帽反馈，无副作用
+    g.flash[ch] = { at: now, kind: 'tap' };
     playSound(g, 'del');
-    if (g.pos > 0) { g.pos--; g.cells.length = g.pos; }
     app.invalidate();
     return;
   }
   const target = word[1][g.pos];
   if (!target) return;
-  const state = judge(ch, target);
-  g.cells[g.pos] = { ch, state };
-  g.pos++;
-  playSound(g, state === 'hit' ? (g.pos % 2 ? 'hit' : 'hit2') : state);
-  if (g.pos >= word[1].length) finishWord(app, g, false);
+  if (ch === target) {
+    // 打对：填绿字前进 + 键帽亮起 + 脆响（两声交替）
+    g.flash[ch] = { at: now, kind: 'hit' };
+    g.cells[g.pos] = { ch, at: now };
+    g.pos++;
+    g.combo++;
+    if (g.combo > g.bestCombo) g.bestCombo = g.combo;
+    playSound(g, g.pos % 2 ? 'hit' : 'hit2');
+    if (g.pos >= word[1].length) finishWord(app, g, false);
+  } else {
+    // 打错：不填格、不变红、不前进，只键帽变暗抖动 + 低沉闷声，记错按
+    g.flash[ch] = { at: now, kind: 'wrong' };
+    g.wrong++;
+    g.combo = 0;
+    playSound(g, 'far');
+  }
   app.invalidate();
 }
 
@@ -504,17 +547,22 @@ function skipWord(app, g) {
 
 function finishWord(app, g, skipped) {
   const word = curWord(g);
-  g.history.push({ cn: word[0], py: word[1], cells: g.cells.slice(), skipped });
-  g.totalTyped += word[1].length;
-  g.totalHit += g.cells.filter(c => c.state === 'hit').length;
+  g.history.push({ cn: word[0], py: word[1], cells: g.cells.slice(), wrong: g.wrong, skipped });
+  g.totalCorrect += g.cells.length;
+  g.totalWrong += g.wrong;
   g.locked = true;
-  g.advanceAt = performance.now() + (skipped ? 350 : 950);
+  if (!skipped) {
+    // 整个词拼完：激励成功音效 + 整排绿闪/大词轻跳，约500ms自动下一词
+    g.wordDoneAt = performance.now();
+    playSound(g, 'win');
+  }
+  g.advanceAt = performance.now() + (skipped ? 350 : 500);
 }
 
 function updateGame(app, g, now) {
   let animating = false;
   for (const k in g.flash) {
-    if (now - g.flash[k] > 130) delete g.flash[k];
+    if (now - g.flash[k].at > 280) delete g.flash[k];
     else animating = true;
   }
   if (g.locked && g.advanceAt && now >= g.advanceAt) {
@@ -532,8 +580,6 @@ function updateGame(app, g, now) {
   if (g.screen === 'play') animating = true; // 当前格脉冲 + 锁定期推进不能停帧
   return animating;
 }
-
-// 详情页：与 Feed 同一局同一 UI 全屏铺满，支持多指独立 + 滑动换键。
 
 function createDetailScene() {
   let app = null;
@@ -632,5 +678,7 @@ window.addEventListener('orientationchange',function(){setTimeout(resize,200);})
 scene.mount(app); resize(); invalidate();
 window.__preview={game:game,scene:scene,app:app,view:view};
 })();
+
+
 
 </script></body></html>
